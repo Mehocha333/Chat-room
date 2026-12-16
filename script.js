@@ -46,6 +46,7 @@ const myPubkey = getPublicKey(secretKey);
 const subId = "aqua_" + Math.random().toString(36).slice(2, 10);
 
 let currentUser = "";
+let myJoinedAt = 0;
 let muted = false;
 let initialLoadDone = false;
 let autoJoinAttempted = false;
@@ -54,7 +55,7 @@ let heartbeatTimer = null;
 
 const sockets = new Map();
 const seenEvents = new Set();
-const activeUsers = new Map();
+const activeUsers = new Map(); // pubkey -> { name, lastSeen, joinedAt }
 
 const pad = (n) => String(n).padStart(2, "0");
 
@@ -182,6 +183,21 @@ function isNicknameTaken(name) {
   return false;
 }
 
+function checkNicknameCollision(otherPubkey, otherName, otherJoinedAt) {
+  if (!currentUser || otherPubkey === myPubkey) return;
+  if (otherName.trim().toLowerCase() !== currentUser.trim().toLowerCase()) return;
+
+  // Earlier joinedAt wins; if tied, lower pubkey wins
+  const otherWasFirst =
+    otherJoinedAt < myJoinedAt ||
+    (otherJoinedAt === myJoinedAt && otherPubkey < myPubkey);
+
+  if (otherWasFirst) {
+    const msg = `Nickname "${currentUser}" is already in use by someone else. Please choose another.`;
+    leaveRoom(msg);
+  }
+}
+
 function handleNostrEvent(event) {
   if (!event || !event.id || seenEvents.has(event.id)) return;
   seenEvents.add(event.id);
@@ -189,16 +205,38 @@ function handleNostrEvent(event) {
   const tags = Array.isArray(event.tags) ? event.tags : [];
   const nickTag = tags.find((t) => t[0] === "nick");
   const typeTag = tags.find((t) => t[0] === "type");
+  const joinedTag = tags.find((t) => t[0] === "joined");
+
   const senderName = nickTag ? nickTag[1] : event.pubkey.slice(0, 8);
   const eventType = typeTag ? typeTag[1] : "chat";
+  const senderJoinedAt = joinedTag ? Number(joinedTag[1]) : event.created_at;
 
   if (event.kind === 20000) {
+    // Someone just opened the page and asked who is online -> reply immediately
+    if (eventType === "ping") {
+      if (currentUser && event.pubkey !== myPubkey) {
+        try {
+          publishEvent(20000, "online", [
+            ["nick", currentUser],
+            ["type", "presence"],
+            ["joined", String(myJoinedAt)]
+          ]);
+        } catch {}
+      }
+      return;
+    }
+
     if (eventType === "leave") {
       activeUsers.delete(event.pubkey);
       renderUsers();
     } else if (eventType === "presence") {
-      activeUsers.set(event.pubkey, { name: senderName, lastSeen: Date.now() });
+      activeUsers.set(event.pubkey, {
+        name: senderName,
+        lastSeen: Date.now(),
+        joinedAt: senderJoinedAt
+      });
       renderUsers();
+      checkNicknameCollision(event.pubkey, senderName, senderJoinedAt);
     }
     return;
   }
@@ -209,8 +247,13 @@ function handleNostrEvent(event) {
     addMessageToUI(displayWho, event.content, event.created_at, isSystem);
 
     if (Date.now() - event.created_at * 1000 < USER_TIMEOUT_MS) {
-      activeUsers.set(event.pubkey, { name: senderName, lastSeen: event.created_at * 1000 });
+      activeUsers.set(event.pubkey, {
+        name: senderName,
+        lastSeen: event.created_at * 1000,
+        joinedAt: senderJoinedAt
+      });
       renderUsers();
+      checkNicknameCollision(event.pubkey, senderName, senderJoinedAt);
     }
     if (initialLoadDone && event.pubkey !== myPubkey) {
       playChime(isSystem ? "join" : "message");
@@ -242,9 +285,29 @@ function connectRelay(url) {
         { kinds: [1, 20000], "#t": [ROOM_TAG], since: sinceSeconds, limit: 60 }
       ])
     );
+
+    // Ask who is currently online right away
+    try {
+      const pingEvent = finalizeEvent(
+        {
+          kind: 20000,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [["t", ROOM_TAG], ["type", "ping"]],
+          content: "ping"
+        },
+        secretKey
+      );
+      seenEvents.add(pingEvent.id);
+      ws.send(JSON.stringify(["EVENT", pingEvent]));
+    } catch {}
+
     if (currentUser) {
       try {
-        publishEvent(20000, "online", [["nick", currentUser], ["type", "presence"]]);
+        publishEvent(20000, "online", [
+          ["nick", currentUser],
+          ["type", "presence"],
+          ["joined", String(myJoinedAt)]
+        ]);
       } catch {}
     }
   };
@@ -257,7 +320,7 @@ function connectRelay(url) {
       } else if (data[0] === "EOSE") {
         initialLoadDone = true;
         messagesEl.scrollTop = messagesEl.scrollHeight;
-        tryAutoJoin();
+        setTimeout(tryAutoJoin, 350);
       }
     } catch {}
   };
@@ -272,7 +335,7 @@ function connectRelay(url) {
 
 updateConnectionStatus();
 RELAYS.forEach(connectRelay);
-setTimeout(tryAutoJoin, 1500);
+setTimeout(tryAutoJoin, 1800);
 
 function publishEvent(kind, content, extraTags = []) {
   const event = finalizeEvent(
@@ -310,7 +373,6 @@ function joinRoom(silent = false) {
   }
   if (value.length > 18 || currentUser) return;
 
-  // Prevent duplicate nicknames
   if (isNicknameTaken(value)) {
     const msg = `Nickname "${value}" is already in use. Please choose another.`;
     nicknameInput.setCustomValidity(msg);
@@ -322,6 +384,7 @@ function joinRoom(silent = false) {
   }
 
   currentUser = value;
+  myJoinedAt = Math.floor(Date.now() / 1000);
   localStorage.setItem(STORAGE_NICK_KEY, currentUser);
 
   nicknameInput.disabled = true;
@@ -331,7 +394,11 @@ function joinRoom(silent = false) {
   sendBtn.disabled = false;
   if (!silent) messageInput.focus();
 
-  activeUsers.set(myPubkey, { name: currentUser, lastSeen: Date.now() });
+  activeUsers.set(myPubkey, {
+    name: currentUser,
+    lastSeen: Date.now(),
+    joinedAt: myJoinedAt
+  });
   renderUsers();
 
   if (!silent) playChime("join");
@@ -340,45 +407,65 @@ function joinRoom(silent = false) {
     if (!silent) {
       const joinEv = publishEvent(1, `${currentUser} joined the room.`, [
         ["nick", currentUser],
-        ["type", "join"]
+        ["type", "join"],
+        ["joined", String(myJoinedAt)]
       ]);
       addMessageToUI("System", joinEv.content, joinEv.created_at, true);
     }
-    publishEvent(20000, "online", [["nick", currentUser], ["type", "presence"]]);
+    publishEvent(20000, "online", [
+      ["nick", currentUser],
+      ["type", "presence"],
+      ["joined", String(myJoinedAt)]
+    ]);
   } catch {}
 
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(() => {
     try {
-      publishEvent(20000, "online", [["nick", currentUser], ["type", "presence"]]);
+      publishEvent(20000, "online", [
+        ["nick", currentUser],
+        ["type", "presence"],
+        ["joined", String(myJoinedAt)]
+      ]);
     } catch {}
   }, HEARTBEAT_MS);
 }
 
-function leaveRoom() {
+function leaveRoom(reason = "") {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   if (currentUser) {
     try {
-      publishEvent(20000, "offline", [["nick", currentUser], ["type", "leave"]]);
+      publishEvent(20000, "offline", [
+        ["nick", currentUser],
+        ["type", "leave"]
+      ]);
     } catch {}
   }
   currentUser = "";
+  myJoinedAt = 0;
   localStorage.removeItem(STORAGE_NICK_KEY);
   activeUsers.delete(myPubkey);
   renderUsers();
 
   nicknameInput.disabled = false;
-  nicknameInput.setCustomValidity("");
   joinBtn.classList.remove("hidden");
   leaveBtn.classList.add("hidden");
   messageInput.disabled = true;
   sendBtn.disabled = true;
+
+  if (typeof reason === "string" && reason) {
+    nicknameInput.setCustomValidity(reason);
+    nicknameInput.reportValidity();
+    addMessageToUI("System", reason, Math.floor(Date.now() / 1000), true);
+  } else {
+    nicknameInput.setCustomValidity("");
+  }
   nicknameInput.focus();
 }
 
 nicknameInput.addEventListener("input", () => nicknameInput.setCustomValidity(""));
 joinBtn.addEventListener("click", () => joinRoom(false));
-leaveBtn.addEventListener("click", leaveRoom);
+leaveBtn.addEventListener("click", () => leaveRoom(""));
 nicknameInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
@@ -399,9 +486,17 @@ $("chatForm").addEventListener("submit", (e) => {
   messageInput.focus();
 
   try {
-    const ev = publishEvent(1, text, [["nick", currentUser], ["type", "chat"]]);
+    const ev = publishEvent(1, text, [
+      ["nick", currentUser],
+      ["type", "chat"],
+      ["joined", String(myJoinedAt)]
+    ]);
     addMessageToUI(currentUser, text, ev.created_at, false);
-    activeUsers.set(myPubkey, { name: currentUser, lastSeen: Date.now() });
+    activeUsers.set(myPubkey, {
+      name: currentUser,
+      lastSeen: Date.now(),
+      joinedAt: myJoinedAt
+    });
     renderUsers();
   } catch {
     addMessageToUI(
@@ -417,7 +512,10 @@ window.addEventListener("beforeunload", () => {
   if (!currentUser) return;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   try {
-    publishEvent(20000, "offline", [["nick", currentUser], ["type", "leave"]]);
+    publishEvent(20000, "offline", [
+      ["nick", currentUser],
+      ["type", "leave"]
+    ]);
   } catch {}
 });
 
