@@ -1,24 +1,22 @@
 import {
-  SimplePool,
   generateSecretKey,
   getPublicKey,
   finalizeEvent
-} from "https://esm.sh/nostr-tools@2.10.4";
+} from "https://cdn.jsdelivr.net/npm/nostr-tools@2.10.4/+esm";
 
 // =========================================================================
-// NOSTR CONFIGURATION (Zero accounts or API keys needed)
+// NOSTR CONFIGURATION
 // =========================================================================
 const RELAYS = [
   "wss://relay.damus.io",
   "wss://nos.lol",
-  "wss://relay.nostr.band",
+  "wss://relay.primal.net",
   "wss://relay.snort.social"
 ];
 
-// Change this tag if you want your own private/custom room name
 const ROOM_TAG = "aqua-lounge-room-001";
-const HEARTBEAT_MS = 30000; // Ping every 30s to stay in Online Users
-const USER_TIMEOUT_MS = 95000; // Remove user if silent for 95s
+const HEARTBEAT_MS = 30000;
+const USER_TIMEOUT_MS = 95000;
 
 const $ = (id) => document.getElementById(id);
 const messagesEl = $("messages");
@@ -28,9 +26,9 @@ const sendBtn = $("sendBtn");
 const joinBtn = $("joinBtn");
 const userListEl = $("userList");
 
-const pool = new SimplePool();
 const secretKey = generateSecretKey();
 const myPubkey = getPublicKey(secretKey);
+const subId = "aqua_" + Math.random().toString(36).slice(2, 10);
 
 let currentUser = "";
 let muted = false;
@@ -38,6 +36,7 @@ let initialLoadDone = false;
 let audioCtx = null;
 let heartbeatTimer = null;
 
+const sockets = new Map(); // url -> WebSocket
 const seenEvents = new Set();
 const activeUsers = new Map(); // pubkey -> { name, lastSeen }
 
@@ -48,7 +47,6 @@ function formatTime(unixSeconds) {
   return pad(d.getHours()) + ":" + pad(d.getMinutes());
 }
 
-// Retro 2005 aqua chime using Web Audio API
 function playChime(type = "message") {
   if (muted) return;
   try {
@@ -78,14 +76,22 @@ function playChime(type = "message") {
     osc.start(now);
     osc.stop(now + 0.24);
   } catch {
-    // Ignore if browser blocks audio before user interaction
+    // Ignore autoplay restrictions
   }
 }
 
-function setConnectionUI(online, label) {
-  $("connectionStatus").textContent = label;
+function updateConnectionStatus() {
+  let openCount = 0;
+  for (const ws of sockets.values()) {
+    if (ws.readyState === WebSocket.OPEN) openCount++;
+  }
+
+  const online = openCount > 0;
+  $("connectionStatus").textContent = online
+    ? `LIVE // ${openCount}/${RELAYS.length} RELAYS`
+    : "CONNECTING TO RELAYS...";
   $("liveDot").classList.toggle("offline", !online);
-  $("sidebarNote").innerHTML = `● CONNECTION STATUS: ${online ? "NOSTR RELAYS" : "CONNECTING..."}<br>Decentralized live chat. No server required.`;
+  $("sidebarNote").innerHTML = `● CONNECTION STATUS: ${online ? `LIVE (${openCount} RELAYS)` : "OFFLINE"}<br>Decentralized live chat. No server required.`;
   $("footerStatus").innerHTML = online
     ? "<b>●</b> RELAYS CONNECTED"
     : "<b>●</b> CONNECTING...";
@@ -93,7 +99,6 @@ function setConnectionUI(online, label) {
     "Connected to public Nostr relays. Messages are signed in your browser and broadcast live with no central database.";
 }
 
-// Insert messages in chronological order (relays can deliver history out of order)
 function addMessageToUI(name, text, createdAt, system = false) {
   const row = document.createElement("div");
   row.className = "message";
@@ -114,7 +119,6 @@ function addMessageToUI(name, text, createdAt, system = false) {
 
   row.append(who, body);
 
-  // Find correct chronological spot
   const existing = Array.from(messagesEl.children);
   const nextNode = existing.find((el) => Number(el.dataset.ts || 0) > createdAt);
   if (nextNode) {
@@ -154,10 +158,101 @@ function renderUsers() {
   $("onlineMeta").textContent = count;
 }
 
-// Periodically prune inactive users
 setInterval(renderUsers, 15000);
 
-async function publishEvent(kind, content, extraTags = []) {
+function handleNostrEvent(event) {
+  if (!event || !event.id || seenEvents.has(event.id)) return;
+  seenEvents.add(event.id);
+
+  const tags = Array.isArray(event.tags) ? event.tags : [];
+  const nickTag = tags.find((t) => t[0] === "nick");
+  const typeTag = tags.find((t) => t[0] === "type");
+  const senderName = nickTag ? nickTag[1] : event.pubkey.slice(0, 8);
+  const eventType = typeTag ? typeTag[1] : "chat";
+
+  if (event.kind === 20000) {
+    if (eventType === "leave") {
+      activeUsers.delete(event.pubkey);
+      renderUsers();
+    } else if (eventType === "presence") {
+      activeUsers.set(event.pubkey, {
+        name: senderName,
+        lastSeen: Date.now()
+      });
+      renderUsers();
+    }
+    return;
+  }
+
+  if (event.kind === 1) {
+    const isSystem = eventType === "join";
+    const displayWho = isSystem ? "System" : senderName;
+
+    addMessageToUI(displayWho, event.content, event.created_at, isSystem);
+
+    if (Date.now() - event.created_at * 1000 < USER_TIMEOUT_MS) {
+      activeUsers.set(event.pubkey, {
+        name: senderName,
+        lastSeen: event.created_at * 1000
+      });
+      renderUsers();
+    }
+
+    if (initialLoadDone && event.pubkey !== myPubkey) {
+      playChime(isSystem ? "join" : "message");
+    }
+  }
+}
+
+function connectRelay(url) {
+  const sinceSeconds = Math.floor(Date.now() / 1000) - 60 * 60 * 24;
+  const ws = new WebSocket(url);
+  sockets.set(url, ws);
+
+  ws.onopen = () => {
+    updateConnectionStatus();
+    ws.send(
+      JSON.stringify([
+        "REQ",
+        subId,
+        {
+          kinds: [1, 20000],
+          "#t": [ROOM_TAG],
+          since: sinceSeconds,
+          limit: 60
+        }
+      ])
+    );
+  };
+
+  ws.onmessage = (msgEvent) => {
+    try {
+      const data = JSON.parse(msgEvent.data);
+      if (data[0] === "EVENT" && data[2]) {
+        handleNostrEvent(data[2]);
+      } else if (data[0] === "EOSE") {
+        initialLoadDone = true;
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+    } catch {
+      // Ignore malformed relay frames
+    }
+  };
+
+  ws.onclose = () => {
+    updateConnectionStatus();
+    setTimeout(() => connectRelay(url), 5000);
+  };
+
+  ws.onerror = () => {
+    ws.close();
+  };
+}
+
+updateConnectionStatus();
+RELAYS.forEach(connectRelay);
+
+function publishEvent(kind, content, extraTags = []) {
   const event = finalizeEvent(
     {
       kind,
@@ -169,85 +264,26 @@ async function publishEvent(kind, content, extraTags = []) {
   );
 
   seenEvents.add(event.id);
-  await Promise.any(pool.publish(RELAYS, event));
+  const payload = JSON.stringify(["EVENT", event]);
+
+  let sentCount = 0;
+  for (const ws of sockets.values()) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(payload);
+      sentCount++;
+    }
+  }
+
+  if (sentCount === 0) {
+    throw new Error("No open relays");
+  }
   return event;
 }
 
 // =========================================================================
-// SUBSCRIBE TO NOSTR RELAYS
-// =========================================================================
-setConnectionUI(false, "CONNECTING TO RELAYS...");
-
-const sinceSeconds = Math.floor(Date.now() / 1000) - 60 * 60 * 24; // Last 24h
-
-pool.subscribeMany(
-  RELAYS,
-  [
-    {
-      kinds: [1, 20000],
-      "#t": [ROOM_TAG],
-      since: sinceSeconds,
-      limit: 60
-    }
-  ],
-  {
-    onevent(event) {
-      if (seenEvents.has(event.id)) return;
-      seenEvents.add(event.id);
-
-      const nickTag = event.tags.find((t) => t[0] === "nick");
-      const typeTag = event.tags.find((t) => t[0] === "type");
-      const senderName = nickTag ? nickTag[1] : event.pubkey.slice(0, 8);
-      const eventType = typeTag ? typeTag[1] : "chat";
-
-      // Handle presence / leave events (kind 20000 ephemeral)
-      if (event.kind === 20000) {
-        if (eventType === "leave") {
-          activeUsers.delete(event.pubkey);
-          renderUsers();
-        } else if (eventType === "presence") {
-          activeUsers.set(event.pubkey, {
-            name: senderName,
-            lastSeen: Date.now()
-          });
-          renderUsers();
-        }
-        return;
-      }
-
-      // Handle chat & join messages (kind 1)
-      if (event.kind === 1) {
-        const isSystem = eventType === "join";
-        const displayWho = isSystem ? "System" : senderName;
-
-        addMessageToUI(displayWho, event.content, event.created_at, isSystem);
-
-        // If recent (last 90s), mark user as active
-        if (Date.now() - event.created_at * 1000 < USER_TIMEOUT_MS) {
-          activeUsers.set(event.pubkey, {
-            name: senderName,
-            lastSeen: event.created_at * 1000
-          });
-          renderUsers();
-        }
-
-        if (initialLoadDone && event.pubkey !== myPubkey) {
-          playChime(isSystem ? "join" : "message");
-        }
-      }
-    },
-    oneose() {
-      initialLoadDone = true;
-      setConnectionUI(true, `LIVE // ${RELAYS.length} RELAYS`);
-      messagesEl.scrollTop = messagesEl.scrollHeight;
-    }
-  }
-);
-
-// =========================================================================
 // JOIN & SEND HANDLERS
 // =========================================================================
-async function joinRoom() {
+function joinRoom() {
   const value = nicknameInput.value.trim().replace(/\s+/g, " ");
   if (!value) {
     nicknameInput.focus();
@@ -267,29 +303,32 @@ async function joinRoom() {
   renderUsers();
   playChime("join");
 
-  // Broadcast join + start presence heartbeat
   try {
-    const joinEv = await publishEvent(1, `${currentUser} joined the room.`, [
+    const joinEv = publishEvent(1, `${currentUser} joined the room.`, [
       ["nick", currentUser],
       ["type", "join"]
     ]);
     addMessageToUI("System", joinEv.content, joinEv.created_at, true);
 
-    await publishEvent(20000, "online", [
+    publishEvent(20000, "online", [
       ["nick", currentUser],
       ["type", "presence"]
     ]);
 
     heartbeatTimer = setInterval(() => {
-      publishEvent(20000, "online", [
-        ["nick", currentUser],
-        ["type", "presence"]
-      ]).catch(() => {});
+      try {
+        publishEvent(20000, "online", [
+          ["nick", currentUser],
+          ["type", "presence"]
+        ]);
+      } catch {
+        // Ignore if temporarily disconnected
+      }
     }, HEARTBEAT_MS);
   } catch {
     addMessageToUI(
       "System",
-      "Could not reach Nostr relays. Check your connection.",
+      "Still connecting to relays… wait a second and try sending a message.",
       Math.floor(Date.now() / 1000),
       true
     );
@@ -304,7 +343,7 @@ nicknameInput.addEventListener("keydown", (e) => {
   }
 });
 
-$("chatForm").addEventListener("submit", async (e) => {
+$("chatForm").addEventListener("submit", (e) => {
   e.preventDefault();
   if (!currentUser) {
     nicknameInput.focus();
@@ -317,7 +356,7 @@ $("chatForm").addEventListener("submit", async (e) => {
   messageInput.focus();
 
   try {
-    const ev = await publishEvent(1, text, [
+    const ev = publishEvent(1, text, [
       ["nick", currentUser],
       ["type", "chat"]
     ]);
@@ -327,25 +366,28 @@ $("chatForm").addEventListener("submit", async (e) => {
   } catch {
     addMessageToUI(
       "System",
-      "Failed to send message to relays.",
+      "Not connected to any relays yet. Check your internet connection.",
       Math.floor(Date.now() / 1000),
       true
     );
   }
 });
 
-// Best-effort leave notification on tab close
 window.addEventListener("beforeunload", () => {
   if (!currentUser) return;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
-  publishEvent(20000, "offline", [
-    ["nick", currentUser],
-    ["type", "leave"]
-  ]).catch(() => {});
+  try {
+    publishEvent(20000, "offline", [
+      ["nick", currentUser],
+      ["type", "leave"]
+    ]);
+  } catch {
+    // Ignore on unload
+  }
 });
 
 // =========================================================================
-// UI CONTROLS (SOUND, SIDEBAR, SETTINGS MODAL)
+// UI CONTROLS
 // =========================================================================
 $("usersBtn").addEventListener("click", () => {
   const hidden = $("sidebar").classList.toggle("hidden");
