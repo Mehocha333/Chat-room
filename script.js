@@ -17,6 +17,8 @@ const RELAYS = [
 const ROOM_TAG = "aqua-lounge-room-001";
 const HEARTBEAT_MS = 30000;
 const USER_TIMEOUT_MS = 95000;
+const STORAGE_SK_KEY = "aqua_nostr_sk_v1";
+const STORAGE_NICK_KEY = "aqua_nostr_nick_v1";
 
 const $ = (id) => document.getElementById(id);
 const messagesEl = $("messages");
@@ -24,21 +26,35 @@ const nicknameInput = $("nickname");
 const messageInput = $("messageInput");
 const sendBtn = $("sendBtn");
 const joinBtn = $("joinBtn");
+const leaveBtn = $("leaveBtn");
 const userListEl = $("userList");
 
-const secretKey = generateSecretKey();
+function getOrCreateSecretKey() {
+  try {
+    const saved = localStorage.getItem(STORAGE_SK_KEY);
+    if (saved) return new Uint8Array(JSON.parse(saved));
+  } catch {}
+  const sk = generateSecretKey();
+  try {
+    localStorage.setItem(STORAGE_SK_KEY, JSON.stringify(Array.from(sk)));
+  } catch {}
+  return sk;
+}
+
+const secretKey = getOrCreateSecretKey();
 const myPubkey = getPublicKey(secretKey);
 const subId = "aqua_" + Math.random().toString(36).slice(2, 10);
 
 let currentUser = "";
 let muted = false;
 let initialLoadDone = false;
+let autoJoinAttempted = false;
 let audioCtx = null;
 let heartbeatTimer = null;
 
-const sockets = new Map(); // url -> WebSocket
+const sockets = new Map();
 const seenEvents = new Set();
-const activeUsers = new Map(); // pubkey -> { name, lastSeen }
+const activeUsers = new Map();
 
 const pad = (n) => String(n).padStart(2, "0");
 
@@ -58,8 +74,8 @@ function playChime(type = "message") {
     const now = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
-
     osc.type = "sine";
+
     if (type === "join") {
       osc.frequency.setValueAtTime(523.25, now);
       osc.frequency.exponentialRampToValueAtTime(783.99, now + 0.12);
@@ -70,14 +86,11 @@ function playChime(type = "message") {
 
     gain.gain.setValueAtTime(0.08, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-
     osc.connect(gain);
     gain.connect(audioCtx.destination);
     osc.start(now);
     osc.stop(now + 0.24);
-  } catch {
-    // Ignore autoplay restrictions
-  }
+  } catch {}
 }
 
 function updateConnectionStatus() {
@@ -95,8 +108,6 @@ function updateConnectionStatus() {
   $("footerStatus").innerHTML = online
     ? "<b>●</b> RELAYS CONNECTED"
     : "<b>●</b> CONNECTING...";
-  $("settingsInfo").textContent =
-    "Connected to public Nostr relays. Messages are signed in your browser and broadcast live with no central database.";
 }
 
 function addMessageToUI(name, text, createdAt, system = false) {
@@ -135,9 +146,7 @@ function addMessageToUI(name, text, createdAt, system = false) {
 function renderUsers() {
   const now = Date.now();
   for (const [pubkey, info] of activeUsers.entries()) {
-    if (now - info.lastSeen > USER_TIMEOUT_MS) {
-      activeUsers.delete(pubkey);
-    }
+    if (now - info.lastSeen > USER_TIMEOUT_MS) activeUsers.delete(pubkey);
   }
 
   userListEl.innerHTML = "";
@@ -145,10 +154,8 @@ function renderUsers() {
     const isMe = pubkey === myPubkey;
     const item = document.createElement("div");
     item.className = "user" + (isMe ? " me" : "");
-
     const dot = document.createElement("i");
     dot.className = "user-dot";
-
     item.append(dot, document.createTextNode(info.name + (isMe ? " (you)" : "")));
     userListEl.appendChild(item);
   }
@@ -159,6 +166,21 @@ function renderUsers() {
 }
 
 setInterval(renderUsers, 15000);
+
+function isNicknameTaken(name) {
+  const target = name.trim().toLowerCase();
+  const now = Date.now();
+  for (const [pubkey, info] of activeUsers.entries()) {
+    if (
+      pubkey !== myPubkey &&
+      now - info.lastSeen <= USER_TIMEOUT_MS &&
+      info.name.trim().toLowerCase() === target
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function handleNostrEvent(event) {
   if (!event || !event.id || seenEvents.has(event.id)) return;
@@ -175,10 +197,7 @@ function handleNostrEvent(event) {
       activeUsers.delete(event.pubkey);
       renderUsers();
     } else if (eventType === "presence") {
-      activeUsers.set(event.pubkey, {
-        name: senderName,
-        lastSeen: Date.now()
-      });
+      activeUsers.set(event.pubkey, { name: senderName, lastSeen: Date.now() });
       renderUsers();
     }
     return;
@@ -187,20 +206,25 @@ function handleNostrEvent(event) {
   if (event.kind === 1) {
     const isSystem = eventType === "join";
     const displayWho = isSystem ? "System" : senderName;
-
     addMessageToUI(displayWho, event.content, event.created_at, isSystem);
 
     if (Date.now() - event.created_at * 1000 < USER_TIMEOUT_MS) {
-      activeUsers.set(event.pubkey, {
-        name: senderName,
-        lastSeen: event.created_at * 1000
-      });
+      activeUsers.set(event.pubkey, { name: senderName, lastSeen: event.created_at * 1000 });
       renderUsers();
     }
-
     if (initialLoadDone && event.pubkey !== myPubkey) {
       playChime(isSystem ? "join" : "message");
     }
+  }
+}
+
+function tryAutoJoin() {
+  if (autoJoinAttempted) return;
+  autoJoinAttempted = true;
+  const savedNick = localStorage.getItem(STORAGE_NICK_KEY);
+  if (savedNick && !currentUser) {
+    nicknameInput.value = savedNick;
+    joinRoom(true);
   }
 }
 
@@ -215,14 +239,14 @@ function connectRelay(url) {
       JSON.stringify([
         "REQ",
         subId,
-        {
-          kinds: [1, 20000],
-          "#t": [ROOM_TAG],
-          since: sinceSeconds,
-          limit: 60
-        }
+        { kinds: [1, 20000], "#t": [ROOM_TAG], since: sinceSeconds, limit: 60 }
       ])
     );
+    if (currentUser) {
+      try {
+        publishEvent(20000, "online", [["nick", currentUser], ["type", "presence"]]);
+      } catch {}
+    }
   };
 
   ws.onmessage = (msgEvent) => {
@@ -233,10 +257,9 @@ function connectRelay(url) {
       } else if (data[0] === "EOSE") {
         initialLoadDone = true;
         messagesEl.scrollTop = messagesEl.scrollHeight;
+        tryAutoJoin();
       }
-    } catch {
-      // Ignore malformed relay frames
-    }
+    } catch {}
   };
 
   ws.onclose = () => {
@@ -244,13 +267,12 @@ function connectRelay(url) {
     setTimeout(() => connectRelay(url), 5000);
   };
 
-  ws.onerror = () => {
-    ws.close();
-  };
+  ws.onerror = () => ws.close();
 }
 
 updateConnectionStatus();
 RELAYS.forEach(connectRelay);
+setTimeout(tryAutoJoin, 1500);
 
 function publishEvent(kind, content, extraTags = []) {
   const event = finalizeEvent(
@@ -262,7 +284,6 @@ function publishEvent(kind, content, extraTags = []) {
     },
     secretKey
   );
-
   seenEvents.add(event.id);
   const payload = JSON.stringify(["EVENT", event]);
 
@@ -273,17 +294,15 @@ function publishEvent(kind, content, extraTags = []) {
       sentCount++;
     }
   }
-
-  if (sentCount === 0) {
-    throw new Error("No open relays");
-  }
+  if (sentCount === 0) throw new Error("No open relays");
   return event;
 }
 
 // =========================================================================
-// JOIN & SEND HANDLERS
+// JOIN / CHANGE NICKNAME / SEND
 // =========================================================================
-function joinRoom() {
+function joinRoom(silent = false) {
+  nicknameInput.setCustomValidity("");
   const value = nicknameInput.value.trim().replace(/\s+/g, " ");
   if (!value) {
     nicknameInput.focus();
@@ -291,55 +310,79 @@ function joinRoom() {
   }
   if (value.length > 18 || currentUser) return;
 
+  // Prevent duplicate nicknames
+  if (isNicknameTaken(value)) {
+    const msg = `Nickname "${value}" is already in use. Please choose another.`;
+    nicknameInput.setCustomValidity(msg);
+    nicknameInput.reportValidity();
+    addMessageToUI("System", msg, Math.floor(Date.now() / 1000), true);
+    if (silent) localStorage.removeItem(STORAGE_NICK_KEY);
+    nicknameInput.focus();
+    return;
+  }
+
   currentUser = value;
+  localStorage.setItem(STORAGE_NICK_KEY, currentUser);
+
   nicknameInput.disabled = true;
-  joinBtn.disabled = true;
-  joinBtn.style.opacity = ".55";
+  joinBtn.classList.add("hidden");
+  leaveBtn.classList.remove("hidden");
   messageInput.disabled = false;
   sendBtn.disabled = false;
-  messageInput.focus();
+  if (!silent) messageInput.focus();
 
   activeUsers.set(myPubkey, { name: currentUser, lastSeen: Date.now() });
   renderUsers();
-  playChime("join");
+
+  if (!silent) playChime("join");
 
   try {
-    const joinEv = publishEvent(1, `${currentUser} joined the room.`, [
-      ["nick", currentUser],
-      ["type", "join"]
-    ]);
-    addMessageToUI("System", joinEv.content, joinEv.created_at, true);
+    if (!silent) {
+      const joinEv = publishEvent(1, `${currentUser} joined the room.`, [
+        ["nick", currentUser],
+        ["type", "join"]
+      ]);
+      addMessageToUI("System", joinEv.content, joinEv.created_at, true);
+    }
+    publishEvent(20000, "online", [["nick", currentUser], ["type", "presence"]]);
+  } catch {}
 
-    publishEvent(20000, "online", [
-      ["nick", currentUser],
-      ["type", "presence"]
-    ]);
-
-    heartbeatTimer = setInterval(() => {
-      try {
-        publishEvent(20000, "online", [
-          ["nick", currentUser],
-          ["type", "presence"]
-        ]);
-      } catch {
-        // Ignore if temporarily disconnected
-      }
-    }, HEARTBEAT_MS);
-  } catch {
-    addMessageToUI(
-      "System",
-      "Still connecting to relays… wait a second and try sending a message.",
-      Math.floor(Date.now() / 1000),
-      true
-    );
-  }
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(() => {
+    try {
+      publishEvent(20000, "online", [["nick", currentUser], ["type", "presence"]]);
+    } catch {}
+  }, HEARTBEAT_MS);
 }
 
-joinBtn.addEventListener("click", joinRoom);
+function leaveRoom() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  if (currentUser) {
+    try {
+      publishEvent(20000, "offline", [["nick", currentUser], ["type", "leave"]]);
+    } catch {}
+  }
+  currentUser = "";
+  localStorage.removeItem(STORAGE_NICK_KEY);
+  activeUsers.delete(myPubkey);
+  renderUsers();
+
+  nicknameInput.disabled = false;
+  nicknameInput.setCustomValidity("");
+  joinBtn.classList.remove("hidden");
+  leaveBtn.classList.add("hidden");
+  messageInput.disabled = true;
+  sendBtn.disabled = true;
+  nicknameInput.focus();
+}
+
+nicknameInput.addEventListener("input", () => nicknameInput.setCustomValidity(""));
+joinBtn.addEventListener("click", () => joinRoom(false));
+leaveBtn.addEventListener("click", leaveRoom);
 nicknameInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
-    joinRoom();
+    joinRoom(false);
   }
 });
 
@@ -356,17 +399,14 @@ $("chatForm").addEventListener("submit", (e) => {
   messageInput.focus();
 
   try {
-    const ev = publishEvent(1, text, [
-      ["nick", currentUser],
-      ["type", "chat"]
-    ]);
+    const ev = publishEvent(1, text, [["nick", currentUser], ["type", "chat"]]);
     addMessageToUI(currentUser, text, ev.created_at, false);
     activeUsers.set(myPubkey, { name: currentUser, lastSeen: Date.now() });
     renderUsers();
   } catch {
     addMessageToUI(
       "System",
-      "Not connected to any relays yet. Check your internet connection.",
+      "Not connected to any relays yet. Check your connection.",
       Math.floor(Date.now() / 1000),
       true
     );
@@ -377,13 +417,8 @@ window.addEventListener("beforeunload", () => {
   if (!currentUser) return;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   try {
-    publishEvent(20000, "offline", [
-      ["nick", currentUser],
-      ["type", "leave"]
-    ]);
-  } catch {
-    // Ignore on unload
-  }
+    publishEvent(20000, "offline", [["nick", currentUser], ["type", "leave"]]);
+  } catch {}
 });
 
 // =========================================================================
